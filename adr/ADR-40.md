@@ -158,8 +158,6 @@ undocumented. On a subsequent `CONNECT` the server:
 - On failure, sends `-ERR 'Authorization Violation'` and closes the connection.
 
 Nothing in `INFO` tells a client whether the server supports this.
-How the server distinguishes a refresh from a legacy client's repeated
-`CONNECT` remains open.
 
 #### Proposed server behavior
 
@@ -169,11 +167,21 @@ How the server distinguishes a refresh from a legacy client's repeated
   lame duck mode, because clients replace their stored `INFO` on each one. The
   value cannot change during the lifetime of the server since trusted operators
   cannot be reloaded. It describes the connected server only, not the cluster.
+- **Identify a refresh.** A subsequent `CONNECT` requests a refresh only
+  if it includes `jwt_refresh: true`. The server never inherits this flag
+  from an earlier `CONNECT`. If the flag is absent or false, the
+  [current behavior](#current-server-behavior) applies.
 - **Same account only.** A refresh must resolve to the account the connection
   is already bound to. When the new credentials resolve to a different account,
   the server rejects the `CONNECT` with `-ERR 'Authorization Violation'` and
   closes the connection. Changing accounts remains a reconnect. The client is
   never placed in the global account during a refresh.
+- **Check the subscription limit.** Before accepting the refresh, the server
+  counts only existing subscriptions that the new permissions allow. If the
+  count is at or below the new effective limit, the refresh proceeds.
+  Otherwise, the server rejects the refresh, sends
+  `-ERR 'maximum subscriptions exceeded'` and closes the connection.
+  It never drops allowed subscriptions to fit the limit.
 - **Keep subscriptions.** The server keeps the existing subscriptions and
   re-evaluates them against the new permissions, the same way it does on a
   configuration reload or an account JWT update. A subscription the new
@@ -181,7 +189,7 @@ How the server distinguishes a refresh from a legacy client's repeated
   `-ERR 'Permissions Violation for Subscription to ...'`. Subscriptions that
   remain allowed never leave the sublist, so queue group membership and
   JetStream consumer interest are preserved for those subscriptions.
-- **Acknowledge success.** After a successful subsequent `CONNECT` with
+- **Acknowledge success.** After a successful refresh with
   `protocol` 1 or greater, the server sends an `INFO` with `connect_info: true`
   carrying the updated connection details, such as `is_system_account`.
   The server sends this acknowledgement only after applying the new
@@ -213,6 +221,7 @@ clears all subscriptions and permits account changes.
   and the connection uses protocol 1 or higher.
   Otherwise return an error so the application can fall back to an On-Demand
   reconnect.
+- Set `jwt_refresh: true` only on the `CONNECT` that requests a refresh.
 - Send a complete `CONNECT` with every authentication field set, signing the
   nonce from the initial `INFO` of the current connection, followed by `PING`.
 - Wait for an `INFO` with `connect_info: true` followed by the `PONG` for
@@ -220,6 +229,9 @@ clears all subscriptions and permits account changes.
   `CONNECT` leaves the outcome unknown.
 - Treat `-ERR 'Authorization Violation'` as failure. The server closes the
   connection and the normal [Reconnect process](#reconnect-process) applies.
+- If the refresh exceeds the subscription limit, the connection closes.
+  If a new `SUB` [exceeds the limit](#maximum-subscriptions-exceeded), only
+  that `SUB` fails.
 - After success, keep every subscription as is and fire no disconnect or
   reconnect events. A subscription the server removes with
   `Permissions Violation` is terminated as described in
