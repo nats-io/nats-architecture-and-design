@@ -121,23 +121,28 @@ those URLs are used.
 #### Why
 
 User JWTs are often short-lived, and permissions are frequently granted or
-revoked by issuing a new user JWT. Today the only way a client can apply new
-credentials is an [On-Demand reconnect](#on-demand-reconnect), which drops the
-connection, repeats the TLS handshake, fires disconnect and reconnect events in
-the application, and recreates every subscription and consumer. Messages
-published while the client is disconnected can be missed.
+revoked by issuing a new JWT. An [on-demand reconnect](#on-demand-reconnect)
+can load the new JWT, but it drops the connection, repeats any TLS handshake,
+and fires disconnect and reconnect events in the application. The client
+must resubscribe and resume its consumers. It can miss Core NATS messages
+until its subscriptions are active again.
 
 Applications want to rotate an expiring JWT before the server sends
 `User Authentication Expired`, and to apply a JWT with new permissions, without
 paying that cost.
+
+For example, a client subscribes to `room.a` and `room.b`. Its new JWT allows
+only `room.b` and `room.c`. On refresh, the server removes `room.a` and keeps
+`room.b` active with the same subscription ID. The client sends a new `SUB`
+only if it wants to receive messages on `room.c`.
 
 #### Current server behavior
 
 The server already processes a `CONNECT` sent on an established client
 connection, any number of times, with no limit per connection (MQTT rejects a
 second `CONNECT`). Since v2.14.0 (nats-server `2d4e3abc`) a subsequent
-`CONNECT` also clears the previous subscriptions. This is undocumented, so no
-client relies on it. On a subsequent `CONNECT` the server:
+`CONNECT` also clears the previous subscriptions. This behavior is
+undocumented. On a subsequent `CONNECT` the server:
 
 - Removes every subscription of the connection before authenticating, whether
   or not the account changes, and places the client in the global account until
@@ -153,6 +158,8 @@ client relies on it. On a subsequent `CONNECT` the server:
 - On failure, sends `-ERR 'Authorization Violation'` and closes the connection.
 
 Nothing in `INFO` tells a client whether the server supports this.
+How the server distinguishes a refresh from a legacy client's repeated
+`CONNECT` remains open.
 
 #### Proposed server behavior
 
@@ -173,21 +180,24 @@ Nothing in `INFO` tells a client whether the server supports this.
   credentials no longer allow is removed and reported with
   `-ERR 'Permissions Violation for Subscription to ...'`. Subscriptions that
   remain allowed never leave the sublist, so queue group membership and
-  JetStream consumer interest are unaffected and no messages are missed.
+  JetStream consumer interest are preserved for those subscriptions.
 - **Acknowledge success.** After a successful subsequent `CONNECT` with
   `protocol` 1 or greater, the server sends an `INFO` with `connect_info: true`
   carrying the updated connection details, such as `is_system_account`.
+  The server sends this acknowledgement only after applying the new
+  permissions and limits and removing denied subscriptions.
 - **Apply only the new credentials.** Once the new `CONNECT` is accepted:
   - Limits are evaluated against the new credentials.
   - The user expiration is replaced by the new one, and cleared when the new
     JWT has none. An account expiration still applies.
   - A message waiting on a stalled subscriber is not delivered to a
-    subscription the refresh removed.
+    subscription the refresh removed. Bytes already queued for delivery
+    may reach the client after the acknowledgement.
 - **Keep the connection identity.** The client ID and connection start time
   stay the same.
 
-A reference implementation is in
-[nats-server#8756](https://github.com/nats-io/nats-server/pull/8756).
+The [earlier prototype](https://github.com/nats-io/nats-server/pull/8756)
+clears all subscriptions and permits account changes.
 
 #### Proposed client behavior
 
@@ -199,13 +209,16 @@ A reference implementation is in
   func (nc *Conn) RefreshCredentials(ctx context.Context) error
   ```
 
-- Only attempt a refresh when the current `INFO` has `jwt_refresh: true`.
+- Only attempt a refresh when the current `INFO` has `jwt_refresh: true`
+  and the connection uses protocol 1 or higher.
   Otherwise return an error so the application can fall back to an On-Demand
   reconnect.
 - Send a complete `CONNECT` with every authentication field set, signing the
   nonce from the initial `INFO` of the current connection, followed by `PING`.
-- Treat an `INFO` with `connect_info: true` followed by `PONG` as success, and
-  `-ERR 'Authorization Violation'` as failure. On failure the server closes the
+- Wait for an `INFO` with `connect_info: true` followed by the `PONG` for
+  the refresh `PING` before reporting success. A timeout after sending
+  `CONNECT` leaves the outcome unknown.
+- Treat `-ERR 'Authorization Violation'` as failure. The server closes the
   connection and the normal [Reconnect process](#reconnect-process) applies.
 - After success, keep every subscription as is and fire no disconnect or
   reconnect events. A subscription the server removes with
