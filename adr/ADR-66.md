@@ -69,6 +69,12 @@ The identifier stays fixed across reauthorizations. A new login, including a
 new `CONNECT` on the same socket, invalidates the old binding. This prevents a
 delayed request for one login from affecting another with the same client ID.
 
+In operator mode, a bound login MUST satisfy the target account's current
+signer, user revocation and bearer token rules. If an account update
+disallows bearer tokens, the server MUST disconnect bound clients using
+bearer grants. The login grant MUST NOT extend or clear an earlier
+authentication deadline set by the credentials used to enter the callout.
+
 ### Requiring a binding
 
 The top-level server option `require_reauth` applies to logins delegated
@@ -157,8 +163,8 @@ The server MUST apply the changes atomically for this connection.
    Clear cached decisions and reply grants issued under the previous policy.
    Preserve the server's restrictions on callout subjects.
 1. Check each subscription, including its queue name. Remove disallowed
-   interest and report a [permissions violation][violation] for each
-   removal. Rebuild delivery filters for retained wildcards.
+   interest and queue one [permissions violation][violation] on the client
+   connection per removed SID. Rebuild delivery filters for retained wildcards.
 1. Keep allowed subscriptions in place with their SIDs and queue membership.
    Granting permission creates no new interest. A client can issue a new
    `SUB` for a previously removed subscription.
@@ -167,13 +173,29 @@ If the remaining subscriptions exceed the new limit, the server MUST reject
 the grant and close the connection. Success preserves the client ID, start
 time and account. The server emits no disconnect or connect event.
 
+Each error identifies the subject, the queue if present and the exact SID.
+For example, if the client has two subscriptions to the same queue and
+loses access to both, it receives two errors in either order.
+
+```text
+-ERR 'Permissions Violation for Subscription to "room.a" using queue "workers" (sid "a")'
+-ERR 'Permissions Violation for Subscription to "room.a" using queue "workers" (sid "b")'
+```
+
+A client following [ADR-40][violation] handles each removal by SID even
+when it has no pending operation. It ends only that subscription, wakes
+waiting readers and excludes it from reconnect replay. The server enforces
+the change without requiring client support or acknowledgement.
+
 [violation]: ADR-40.md#permissions-violation
 
 ### Reply and failure handling
 
 The reply uses the server API response envelope. For client 7, the server
 returns `{"cid":7,"applied":true}` in `data`. It MUST send this reply only
-after the new permissions and subscription changes take effect.
+after applying the new permissions and queuing all removal errors.
+When the caller and client use separate connections, the caller may
+receive the reply before the client receives the errors.
 All subsequent publish, subscribe and delivery decisions use the new policy.
 If delivery stalled before the server could queue a message, the server MUST
 recheck it before queuing it. Already queued bytes may arrive after the reply.
