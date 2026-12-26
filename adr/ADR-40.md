@@ -199,9 +199,9 @@ Nothing in `INFO` tells a client whether the server supports this.
   It never drops allowed subscriptions to fit the limit.
 - **Keep subscriptions.** The server keeps the existing subscriptions and
   re-evaluates them against the new permissions, the same way it does on a
-  configuration reload or an account JWT update. A subscription the new
-  credentials no longer allow is removed and reported with
-  `-ERR 'Permissions Violation for Subscription to ...'`. Subscriptions that
+  configuration reload or an account JWT update. The server removes denied
+  subscriptions and sends one [permissions violation](#permissions-violation)
+  per removed SID before the refresh acknowledgement. Subscriptions that
   remain allowed never leave the sublist, so queue group membership and
   JetStream consumer interest are preserved for those subscriptions.
 - **Acknowledge success.** After a successful refresh with
@@ -265,9 +265,8 @@ clears all subscriptions and permits account changes.
   that `SUB` fails.
 - After success, retain allowed subscriptions with their original IDs
   without sending another `SUB`. Fire no disconnect or reconnect events.
-  A subscription the server removes with
-  `Permissions Violation` is terminated as described in
-  [Permissions Violation](#permissions-violation).
+  Handle each [removal by SID](#permissions-violation) as it arrives,
+  even when no refresh is pending.
 - Optionally refresh automatically shortly before the user JWT expires, when the
   credentials source can provide a newer JWT.
 
@@ -554,23 +553,31 @@ subscription handling the response, this means that you can search subscriptions
 related to request and reply subjects, and notify them via the response
 mechanism for the request depending on the type of operation that was rejected.
 
-For subscription errors, a second level parse for `/using queue "(\S+)"/` will
-yield the `queue` if any that was used during the subscribe operation. This
-means that a client may have permissions on a subscription, but not in a
-specific queue or some other permutation of the subject/queue.
+When a permission change removes an existing subscription, the server MUST
+send one error per removed subscription ID (SID), even when several
+subscriptions share a subject and queue. The queue name appears only for
+queue subscriptions. Errors may arrive in any order.
 
-The server unfortunately doesn't make it easy for the client to know the actual
-subscription (SID) hosting the error but the logic for processing is simple:
-notify the first subscription that matches the subject and queue name (this
-assumes you track the subject and queue name in your internal subscription
-representation) - the server will send multiple error protocol messages (one per
-offense) so if multiple subscriptions, you will be able to notify all of them.
+```text
+-ERR 'Permissions Violation for Subscription to "room.a" (sid "7")'
+-ERR 'Permissions Violation for Subscription to "room.a" using queue "workers" (sid "8")'
+```
 
-For subscriptions, errors are _terminal_ for the subscription, as the server
-cancels the clients interest. so the client will never get any messages on it.
-It is very convenient for client user code to receive an error using some
-mechanism associated with the subscription in question as this will simplify the
-handling of the client code.
+Process these errors whenever they arrive, including when the server
+initiates a change. Treat the quoted SID as an opaque string scoped to the
+connection that received the error. Look up that SID and verify the subject
+and queue, including the absence of a queue. If the SID is unknown or the
+details disagree, report the error without closing another subscription.
+
+Only when the error omits the SID, as can happen for a rejected `SUB` or
+with an older server, fall back to the first matching subscription by
+subject and queue. These fields alone cannot distinguish duplicates.
+
+A subscription permission error is _terminal_ for the identified
+subscription. Wake waiting readers with the error, notify the subscription's
+error handler if present and exclude the subscription from reconnect replay.
+Leave all other subscriptions active. Restoring permission does not restore
+interest. The application must subscribe again.
 
 It is also useful to have some sort of Promise/Future/etc that will get resolved
 when a subscription closes (will not yield any more messages) - The
