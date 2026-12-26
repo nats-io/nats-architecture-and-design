@@ -13,6 +13,7 @@
 | 2        | 2024-6-24  | @aricart  | Added protocol error section                 |
 | 3        | 2024-9-30  | @Jarema   | Add connection Statistics                    |
 | 4        | 2025-11-05 | @piotrpio | Add custom server pool and reconnect handler |
+| 5        | 2026-10-16 | @yordis   | Propose credential refresh without reconnect |
 
 ## Summary
 
@@ -111,12 +112,188 @@ those URLs are used.
 
 **TODO**: Add more in-depth explanation how topology discovery works.
 
+### Credential Refresh Without Reconnect (Proposed)
+
+> [!NOTE]
+> This section is a proposal under discussion. Clients must check the
+> connected server's capabilities before attempting a refresh.
+
+#### Why
+
+User JWTs are often short-lived, and permissions are frequently granted or
+revoked by issuing a new JWT. An [on-demand reconnect](#on-demand-reconnect)
+can load the new JWT, but it drops the connection, repeats any TLS handshake,
+and fires disconnect and reconnect events in the application. The client
+must resubscribe and resume its consumers. It can miss Core NATS messages
+until its subscriptions are active again.
+
+Applications want to rotate an expiring JWT before the server sends
+`User Authentication Expired`, and to apply a JWT with new permissions, without
+paying that cost.
+
+For example, a client subscribes to `room.a` and `room.b`. Its new JWT allows
+only `room.b` and `room.c`. On refresh, the server removes `room.a` and keeps
+`room.b` active with the same subscription ID. The client sends a new `SUB`
+only if it wants to receive messages on `room.c`.
+
+#### Current server behavior
+
+The server already processes a `CONNECT` sent on an established client
+connection, any number of times, with no limit per connection (MQTT rejects a
+second `CONNECT`). Since v2.14.0 (nats-server `2d4e3abc`) a subsequent
+`CONNECT` also clears the previous subscriptions. This behavior is
+undocumented. On a subsequent `CONNECT` the server:
+
+- Removes every subscription of the connection before authenticating, whether
+  or not the account changes, and places the client in the global account until
+  authentication completes.
+- Runs authentication again with whatever mechanism the `CONNECT` uses. No new
+  nonce is issued, so signatures are verified against the nonce from the
+  initial `INFO`.
+- Decodes the new `CONNECT` on top of the previous options, so fields omitted
+  from it keep their previous values.
+- On success, rebuilds the account binding, permissions, and limits from the
+  new credentials, re-arms the expiration timer, and publishes a new `$SYS`
+  connect event. Nothing is sent back except `+OK` in verbose mode.
+- On failure, sends `-ERR 'Authorization Violation'` and closes the connection.
+
+Nothing in `INFO` tells a client whether the server supports this.
+
+#### Proposed server behavior
+
+- **Advertise support.** `INFO` carries `jwt_refresh: true` on client
+  connections when the server runs in operator mode. The field is present on
+  every `INFO`, including asynchronous ones sent on cluster topology changes or
+  lame duck mode, because clients replace their stored `INFO` on each one.
+  The flag describes the connected server. Other servers in the cluster may
+  differ. The server advertises the capability before it knows which user
+  will connect, so the flag alone cannot establish eligibility.
+- **Identify a refresh.** A subsequent `CONNECT` requests a refresh only
+  if it includes `jwt_refresh: true`. The server never inherits this flag
+  from an earlier `CONNECT`. If the flag is absent or false, the
+  [current behavior](#current-server-behavior) applies.
+- **Check eligibility.** Refresh requires protocol 1 or higher and direct
+  user JWT authentication in operator mode. The negotiated protocol stays
+  fixed. Username and password, tokens, standalone NKeys, custom authentication
+  and auth callout are outside this proposal. The server rejects refresh
+  for a delegated login or an account with external authorization.
+- **Validate the new credentials.** The server requires an explicit user JWT
+  and checks it against current account policy. For a non-bearer JWT, the
+  server verifies the signature over the initial connection nonce using
+  the new JWT's user key.
+  A bearer JWT requires no signature when the account permits bearer tokens.
+  The server never fills missing refresh credentials from a previous
+  `CONNECT` or the WebSocket upgrade cookies.
+- **Stay in the same account.** The new JWT may name a different user key
+  in the current account. The server updates the authenticated user and
+  evaluates permissions under that identity. It never moves the connection
+  to the global account during refresh. Changing accounts requires a reconnect.
+- **Reject failed authentication.** An ineligible refresh, invalid credentials
+  or an account change results in `-ERR 'Authorization Violation'` and a
+  closed connection. The client cannot continue under its previous grant.
+- **Check the subscription limit.** Before accepting the refresh, the server
+  counts only existing subscriptions that the new permissions allow. If the
+  count is at or below the new effective limit, the refresh proceeds.
+  Otherwise, the server rejects the refresh, sends
+  `-ERR 'maximum subscriptions exceeded'` and closes the connection.
+  It never drops allowed subscriptions to fit the limit.
+- **Keep subscriptions.** The server keeps the existing subscriptions and
+  re-evaluates them against the new permissions, the same way it does on a
+  configuration reload or an account JWT update. The server removes denied
+  subscriptions and sends one [permissions violation](#permissions-violation)
+  per removed SID before the refresh acknowledgement. Subscriptions that
+  remain allowed never leave the sublist, so queue group membership and
+  JetStream consumer interest are preserved for those subscriptions.
+- **Acknowledge success.** After a successful refresh with
+  `protocol` 1 or greater, the server sends an `INFO` with `connect_info: true`
+  carrying the updated connection details, such as `is_system_account`.
+  The server sends this acknowledgement only after applying the new
+  permissions and limits and removing denied subscriptions.
+- **Apply only the new credentials.** Once the new `CONNECT` is accepted:
+  - Limits are evaluated against the new credentials.
+  - The user expiration is replaced by the new one, and cleared when the new
+    JWT has none. An account expiration still applies.
+  - A message waiting on a stalled subscriber is not delivered to a
+    subscription the refresh removed. Bytes already queued for delivery
+    may reach the client after the acknowledgement.
+- **Keep the connection identity.** The client ID and connection start time
+  stay the same.
+
+The [earlier prototype](https://github.com/nats-io/nats-server/pull/8756)
+clears all subscriptions and permits account changes.
+
+#### Proposed client behavior
+
+- Expose an explicit operation on the connection handle, for example:
+
+  ```go
+  // RefreshCredentials re-authenticates the current connection without
+  // reconnecting. It fails if the server does not advertise jwt_refresh.
+  func (nc *Conn) RefreshCredentials(ctx context.Context) error
+  ```
+
+- Require `jwt_refresh: true` in the current server's `INFO`, protocol 1 or
+  higher and a direct JWT login. If a prerequisite is missing, return a local
+  error so the application can use [on-demand reconnect](#on-demand-reconnect).
+  Applications using auth callout must take this path even when the initial
+  login presents a JWT to the server.
+- Keep the nonce from the initial `INFO` independently of subsequent `INFO`
+  updates. On reconnect, discard the previous nonce and capability and read
+  both from the new connection.
+- Obtain the replacement JWT and any required signature before writing.
+  A WebSocket client that can only authenticate through cookies must
+  reconnect. A local credential or signing error leaves the connection intact.
+- Finish the initial handshake, including its `connect_info` update, before
+  starting a refresh. Serialize refreshes. Send a complete `CONNECT` with
+  the new credentials and unchanged negotiated options, immediately followed
+  by `PING`. Set `jwt_refresh: true` only on that `CONNECT`.
+- Wait for an `INFO` with `connect_info: true` for this refresh followed by
+  the `PONG` for its `PING`. Match `PONG` replies in send order. Earlier
+  replies and unrelated `INFO` updates cannot complete the refresh. Apply
+  the acknowledged limits, including `max_payload`, before reporting success.
+  A timeout after writing `CONNECT` leaves the outcome unknown. Reconnect
+  before retrying if the client cannot correlate the outstanding reply.
+- Order publishes through the same writer. The server checks publishes
+  before the refresh `CONNECT` under the previous permissions and those
+  after it under the new permissions if the refresh succeeds. Clients may
+  pipeline publishes. Applications that need confirmation before publishing
+  must wait for refresh success.
+- Treat `-ERR 'Authorization Violation'` as failure. The server closes the
+  connection and the normal [Reconnect process](#reconnect-process) applies.
+- If the refresh exceeds the subscription limit, the connection closes.
+  If a new `SUB` [exceeds the limit](#maximum-subscriptions-exceeded), only
+  that `SUB` fails.
+- After success, retain allowed subscriptions with their original IDs
+  without sending another `SUB`. Fire no disconnect or reconnect events.
+  Handle each [removal by SID](#permissions-violation) as it arrives,
+  even when no refresh is pending.
+- Optionally refresh automatically shortly before the user JWT expires, when the
+  credentials source can provide a newer JWT.
+
+#### Security considerations for refresh
+
+The nonce is scoped to the connection. Reusing the existing challenge keeps
+the signing flow compatible with subsequent `CONNECT` commands. A signature
+can be reused on that connection for the same key. It provides no proof of
+freshness for an individual refresh. Protect the connection with TLS and
+keep JWTs and signatures out of logs. Reconnect when a fresh challenge is
+required.
+
+Changing the user key supports key rotation. The connection ID, retained
+subscriptions and already queued deliveries survive that change. Use a new
+connection when passing control to another principal that must be isolated
+from earlier traffic.
+
 ### Reconnection Strategies (In progress)
 
 #### On-Demand reconnect
 
 Client should have a way that allows users to force reconnection process. This
 can be useful for refreshing auth or rebalancing clients.
+
+When the server supports it, prefer a
+[Credential Refresh](#credential-refresh-without-reconnect-proposed) to apply
+new credentials.
 
 When triggered, client will drop connection to the current server and perform
 standard reconnection process. That means that all subscriptions and consumers
@@ -376,23 +553,31 @@ subscription handling the response, this means that you can search subscriptions
 related to request and reply subjects, and notify them via the response
 mechanism for the request depending on the type of operation that was rejected.
 
-For subscription errors, a second level parse for `/using queue "(\S+)"/` will
-yield the `queue` if any that was used during the subscribe operation. This
-means that a client may have permissions on a subscription, but not in a
-specific queue or some other permutation of the subject/queue.
+When a permission change removes an existing subscription, the server MUST
+send one error per removed subscription ID (SID), even when several
+subscriptions share a subject and queue. The queue name appears only for
+queue subscriptions. Errors may arrive in any order.
 
-The server unfortunately doesn't make it easy for the client to know the actual
-subscription (SID) hosting the error but the logic for processing is simple:
-notify the first subscription that matches the subject and queue name (this
-assumes you track the subject and queue name in your internal subscription
-representation) - the server will send multiple error protocol messages (one per
-offense) so if multiple subscriptions, you will be able to notify all of them.
+```text
+-ERR 'Permissions Violation for Subscription to "room.a" (sid "7")'
+-ERR 'Permissions Violation for Subscription to "room.a" using queue "workers" (sid "8")'
+```
 
-For subscriptions, errors are _terminal_ for the subscription, as the server
-cancels the clients interest. so the client will never get any messages on it.
-It is very convenient for client user code to receive an error using some
-mechanism associated with the subscription in question as this will simplify the
-handling of the client code.
+Process these errors whenever they arrive, including when the server
+initiates a change. Treat the quoted SID as an opaque string scoped to the
+connection that received the error. Look up that SID and verify the subject
+and queue, including the absence of a queue. If the SID is unknown or the
+details disagree, report the error without closing another subscription.
+
+Only when the error omits the SID, as can happen for a rejected `SUB` or
+with an older server, fall back to the first matching subscription by
+subject and queue. These fields alone cannot distinguish duplicates.
+
+A subscription permission error is _terminal_ for the identified
+subscription. Wake waiting readers with the error, notify the subscription's
+error handler if present and exclude the subscription from reconnect replay.
+Leave all other subscriptions active. Restoring permission does not restore
+interest. The application must subscribe again.
 
 It is also useful to have some sort of Promise/Future/etc that will get resolved
 when a subscription closes (will not yield any more messages) - The
@@ -421,6 +606,10 @@ the client expire while the client is connected to the server. It is followed by
 a server disconnect. This error should be notified in the async handler. On
 reconnect the client is going to be rejected with `Authorization Violation` and
 follow its reconnect logic.
+
+A client that supports
+[Credential Refresh](#credential-refresh-without-reconnect-proposed) can avoid
+this error by refreshing before the user JWT expires.
 
 #### Account Expiration
 
