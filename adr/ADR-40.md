@@ -115,8 +115,8 @@ those URLs are used.
 ### Credential Refresh Without Reconnect (Proposed)
 
 > [!NOTE]
-> This section is a proposal under discussion and is not implemented by
-> servers or clients. See [Open questions](#open-questions).
+> This section is a proposal under discussion. Clients must check the
+> connected server's capabilities before attempting a refresh.
 
 #### Why
 
@@ -164,18 +164,33 @@ Nothing in `INFO` tells a client whether the server supports this.
 - **Advertise support.** `INFO` carries `jwt_refresh: true` on client
   connections when the server runs in operator mode. The field is present on
   every `INFO`, including asynchronous ones sent on cluster topology changes or
-  lame duck mode, because clients replace their stored `INFO` on each one. The
-  value cannot change during the lifetime of the server since trusted operators
-  cannot be reloaded. It describes the connected server only, not the cluster.
+  lame duck mode, because clients replace their stored `INFO` on each one.
+  The flag describes the connected server. Other servers in the cluster may
+  differ. The server advertises the capability before it knows which user
+  will connect, so the flag alone cannot establish eligibility.
 - **Identify a refresh.** A subsequent `CONNECT` requests a refresh only
   if it includes `jwt_refresh: true`. The server never inherits this flag
   from an earlier `CONNECT`. If the flag is absent or false, the
   [current behavior](#current-server-behavior) applies.
-- **Same account only.** A refresh must resolve to the account the connection
-  is already bound to. When the new credentials resolve to a different account,
-  the server rejects the `CONNECT` with `-ERR 'Authorization Violation'` and
-  closes the connection. Changing accounts remains a reconnect. The client is
-  never placed in the global account during a refresh.
+- **Check eligibility.** Refresh requires protocol 1 or higher and direct
+  user JWT authentication in operator mode. The negotiated protocol stays
+  fixed. Username and password, tokens, standalone NKeys, custom authentication
+  and auth callout are outside this proposal. The server rejects refresh
+  for a delegated login or an account with external authorization.
+- **Validate the new credentials.** The server requires an explicit user JWT
+  and checks it against current account policy. For a non-bearer JWT, the
+  server verifies the signature over the initial connection nonce using
+  the new JWT's user key.
+  A bearer JWT requires no signature when the account permits bearer tokens.
+  The server never fills missing refresh credentials from a previous
+  `CONNECT` or the WebSocket upgrade cookies.
+- **Stay in the same account.** The new JWT may name a different user key
+  in the current account. The server updates the authenticated user and
+  evaluates permissions under that identity. It never moves the connection
+  to the global account during refresh. Changing accounts requires a reconnect.
+- **Reject failed authentication.** An ineligible refresh, invalid credentials
+  or an account change results in `-ERR 'Authorization Violation'` and a
+  closed connection. The client cannot continue under its previous grant.
 - **Check the subscription limit.** Before accepting the refresh, the server
   counts only existing subscriptions that the new permissions allow. If the
   count is at or below the new effective limit, the refresh proceeds.
@@ -217,47 +232,58 @@ clears all subscriptions and permits account changes.
   func (nc *Conn) RefreshCredentials(ctx context.Context) error
   ```
 
-- Only attempt a refresh when the current `INFO` has `jwt_refresh: true`
-  and the connection uses protocol 1 or higher.
-  Otherwise return an error so the application can fall back to an On-Demand
-  reconnect.
-- Set `jwt_refresh: true` only on the `CONNECT` that requests a refresh.
-- Send a complete `CONNECT` with every authentication field set, signing the
-  nonce from the initial `INFO` of the current connection, followed by `PING`.
-- Wait for an `INFO` with `connect_info: true` followed by the `PONG` for
-  the refresh `PING` before reporting success. A timeout after sending
-  `CONNECT` leaves the outcome unknown.
+- Require `jwt_refresh: true` in the current server's `INFO`, protocol 1 or
+  higher and a direct JWT login. If a prerequisite is missing, return a local
+  error so the application can use [on-demand reconnect](#on-demand-reconnect).
+  Applications using auth callout must take this path even when the initial
+  login presents a JWT to the server.
+- Keep the nonce from the initial `INFO` independently of subsequent `INFO`
+  updates. On reconnect, discard the previous nonce and capability and read
+  both from the new connection.
+- Obtain the replacement JWT and any required signature before writing.
+  A WebSocket client that can only authenticate through cookies must
+  reconnect. A local credential or signing error leaves the connection intact.
+- Finish the initial handshake, including its `connect_info` update, before
+  starting a refresh. Serialize refreshes. Send a complete `CONNECT` with
+  the new credentials and unchanged negotiated options, immediately followed
+  by `PING`. Set `jwt_refresh: true` only on that `CONNECT`.
+- Wait for an `INFO` with `connect_info: true` for this refresh followed by
+  the `PONG` for its `PING`. Match `PONG` replies in send order. Earlier
+  replies and unrelated `INFO` updates cannot complete the refresh. Apply
+  the acknowledged limits, including `max_payload`, before reporting success.
+  A timeout after writing `CONNECT` leaves the outcome unknown. Reconnect
+  before retrying if the client cannot correlate the outstanding reply.
+- Order publishes through the same writer. The server checks publishes
+  before the refresh `CONNECT` under the previous permissions and those
+  after it under the new permissions if the refresh succeeds. Clients may
+  pipeline publishes. Applications that need confirmation before publishing
+  must wait for refresh success.
 - Treat `-ERR 'Authorization Violation'` as failure. The server closes the
   connection and the normal [Reconnect process](#reconnect-process) applies.
 - If the refresh exceeds the subscription limit, the connection closes.
   If a new `SUB` [exceeds the limit](#maximum-subscriptions-exceeded), only
   that `SUB` fails.
-- After success, keep every subscription as is and fire no disconnect or
-  reconnect events. A subscription the server removes with
+- After success, retain allowed subscriptions with their original IDs
+  without sending another `SUB`. Fire no disconnect or reconnect events.
+  A subscription the server removes with
   `Permissions Violation` is terminated as described in
   [Permissions Violation](#permissions-violation).
 - Optionally refresh automatically shortly before the user JWT expires, when the
   credentials source can provide a newer JWT.
 
-#### Open questions
+#### Security considerations for refresh
 
-- Should a refresh be allowed to change the user within the account, or be
-  limited to the same user public key?
-- Should the server issue a fresh nonce for each subsequent `CONNECT`, for
-  example in the acknowledging `INFO`, so that a captured signature cannot be
-  replayed?
-- Should other authentication mechanisms (user and password, token, nkey, auth
-  callout) be advertised and supported too, and should the `INFO` field be named
-  more generally than `jwt_refresh`?
-- Should a failed refresh keep the connection with its previous credentials and
-  report an error, instead of closing it?
-- Is an `INFO` with `connect_info: true` a sufficient acknowledgement, or does
-  this need a dedicated protocol message?
-- Should clients hold publishes between the `CONNECT` and its acknowledgement?
-  Publishes sent before the `CONNECT` are authorized with the previous
-  credentials and publishes after it with the new ones.
-- How should WebSocket connections that authenticate with a cookie behave on a
-  subsequent `CONNECT`?
+The nonce is scoped to the connection. Reusing the existing challenge keeps
+the signing flow compatible with subsequent `CONNECT` commands. A signature
+can be reused on that connection for the same key. It provides no proof of
+freshness for an individual refresh. Protect the connection with TLS and
+keep JWTs and signatures out of logs. Reconnect when a fresh challenge is
+required.
+
+Changing the user key supports key rotation. The connection ID, retained
+subscriptions and already queued deliveries survive that change. Use a new
+connection when passing control to another principal that must be isolated
+from earlier traffic.
 
 ### Reconnection Strategies (In progress)
 
