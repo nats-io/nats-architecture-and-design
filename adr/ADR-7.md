@@ -7,12 +7,16 @@
 |Status  |Partially Implemented|
 |Tags    |server, client, jetstream|
 
+| Revision | Date       | Author  | Info |
+|----------|------------|---------|------|
+| Proposed | 2026-12-26 | @yordis | Extend server error codes to Core NATS |
+
 ## Status
 
 Partially Implemented in [#1811](https://github.com/nats-io/nats-server/issues/1811) and [#2409](https://github.com/nats-io/nats-server/pull/2409)
 
-The current focus is JetStream APIs, we will as a followup do a refactor and generalization and move onto other
-areas of the server.
+The current implementation focuses on JetStream APIs. The
+[Core NATS extension](#core-nats-error-codes-proposed) is proposed.
 
 ## Context
 
@@ -62,6 +66,42 @@ stream not found (10059)
 The `nats` CLI will have a lookup system like `nats error 10059` that will show details of this error including help,
 urls and such. It will also assist in listing and searching errors.  The same could be surfaced later in documentation
 and other areas.
+
+## Core NATS error codes (proposed)
+
+We propose reserving 30000 through 39999 for Core NATS `-ERR` frames.
+[ADR-40](ADR-40.md#structured-core-nats-errors-proposed) defines negotiation
+and the fields required for each context. JetStream responses are unchanged.
+
+| Proposed `err_code` | Condition | Context |
+| --- | --- | --- |
+| 30001 | The server denied a new subscription for lack of permission. | Subscription |
+| 30002 | The server removed an existing subscription after a permission change. | Subscription |
+| 30003 | The server denied a publish to the specified subject. | Publish |
+| 30004 | A new subscription would exceed the subscription limit. | Subscription |
+| 30005 | Existing subscriptions exceed a reduced limit and the server is closing the connection. | Connection |
+| 30006 | A publish exceeded the maximum payload size and the server is closing the connection. | Connection |
+| 30007 | A subscription subject has too many tokens. | Subscription |
+| 30008 | The subscription subject is invalid. | Subscription |
+| 30009 | The publish subject is invalid. | Publish |
+| 30010 | The server denied a publish because of its reply subject. | Publish |
+| 30011 | The connection is stale. | Connection |
+| 30012 | The server connection limit was exceeded. | Connection |
+| 30013 | The account connection limit was exceeded. | Connection |
+| 30014 | Authorization failed. | Connection |
+| 30015 | User authentication expired. | Connection |
+| 30016 | Account authentication expired. | Connection |
+| 30017 | User authentication was revoked. | Connection |
+| 30018 | The server received an unknown protocol operation. | Connection |
+| 30019 | A control line exceeded its size limit. | Connection |
+| 30020 | The client requested an invalid protocol version. | Connection |
+| 30021 | The client requested no responders without header support. | Connection |
+| 30022 | Account registration failed. | Connection |
+| 30023 | Unclassified error. | None |
+
+Use `30023` only when no defined code applies and no specific client action
+is required. Assign a new code for a different meaning or set of required
+fields. Never reuse a retired code.
 
 ## Using in code
 
