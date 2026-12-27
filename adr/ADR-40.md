@@ -13,6 +13,7 @@
 | 2        | 2024-6-24  | @aricart  | Added protocol error section                 |
 | 3        | 2024-9-30  | @Jarema   | Add connection Statistics                    |
 | 4        | 2025-11-05 | @piotrpio | Add custom server pool and reconnect handler |
+| 5        | 2026-12-26 | @yordis   | Propose negotiated Core NATS errors          |
 
 ## Summary
 
@@ -356,7 +357,106 @@ that it is difficult for the client to know if the error is recoverable (simply
 attempt to reconnect later) or not. In some cases a client connection will never
 resolve unless the number of maximum reconnect attempts is specified.
 
+#### Structured Core NATS errors (proposed)
+
+We ran into a problem matching permission errors to subscriptions.
+Consider two subscriptions on one connection.
+
+```text
+SUB orders workers 7
+SUB orders workers 8
+```
+
+A [denial][core-deny] omits the subscription ID (SID). A [removal][core-remove]
+includes it in the error text, but removals can arrive in either order.
+Matching by subject and queue can notify the wrong callback.
+
+We propose returning an [error code][core-codes] and the affected identifiers
+in `-ERR`. For example, if a permission change removes subscription `8`,
+the client can notify its callback without parsing the message text.
+
+```text
+-ERR {"err_code":30002,"sid":"8","subject":"orders","queue":"workers"}
+```
+
+##### Negotiation
+
+Changing the [existing text][core-discussion] can break clients that parse
+it. As with [headers](ADR-4.md#enabling-message-headers), the server advertises
+`"structured_errors":true` in its initial [INFO][INFO]. Only then MAY a
+client opt in with the same field in its initial [CONNECT][CONNECT].
+
+Use text until the server accepts `CONNECT`, including for failed logins.
+If either peer omits or disables the option, keep text for the entire
+connection. If both opt in, every subsequent Core NATS `-ERR` MUST use JSON,
+including errors from timers and configuration changes. Advertise support
+only if every such error can be encoded. Send one frame per error, including
+one per removed subscription. Existing silent closes remain silent.
+
+A pipelined `SUB` can fail before the first `PONG`. An opted-in client
+recognizes acceptance by the first `-ERR {`, the `+OK` for `CONNECT` or
+the `PONG` for a subsequent `PING`. From then on, text errors are protocol
+errors. Later `INFO` or `CONNECT` messages cannot switch formats. Negotiate
+again on each reconnect.
+
+##### Wire format
+
+Send `-ERR`, one space, a UTF-8 JSON object starting with `{` and CRLF.
+Choose the integer `err_code` from [ADR-7][core-codes] at the source of
+the error. The optional `description` string is for display only.
+
+| Context | Additional fields |
+| --- | --- |
+| Subscription | Original nonempty `sid` and `subject` strings from `SUB`, plus `queue` only for a queue subscription |
+| Publish | Original `subject` string, even for a denied reply. Omit the reply address. |
+| Connection or none | Omit `sid`, `subject` and `queue`. |
+
+Return errors only on the originating connection. A SID identifies a
+subscription, as in [`MSG`](https://docs.nats.io/reference/protocols/client).
+It grants no authority. Treat `"07"` and `"7"` as distinct opaque strings.
+Opted-in clients MUST NOT reuse a SID on one connection because a delayed
+error could match a new subscription. Keep sensitive data out of SIDs.
+
+Use a JSON serializer. Never expose credentials, payloads, raw protocol
+excerpts or internal routing identifiers. Both peers MUST enforce a 32 KiB
+line limit including framing and CRLF to allow for escaping a [default
+4 KiB input line][core-size]. Omit the description first if needed. Close
+the connection if required fields cannot fit or be encoded losslessly.
+
+##### Client behavior
+
+Parse JSON only in negotiated `-ERR` frames on the current connection.
+Validate the entire object before acting. Treat malformed JSON, duplicate
+keys, invalid types and missing required fields as protocol errors. Never
+fall back to text parsing. Ignore unknown optional fields.
+
+Report errors asynchronously. For a known subscription error, match the SID,
+subject and queue (including its absence) on this connection. On an exact
+match, notify and end only that subscription and exclude it from reconnect
+replay. Never substitute another subscription. A publish error leaves
+subscriptions alone and does not identify a particular message for retry.
+
+Use existing recovery paths for known codes, including stale connections
+and expired credentials. Preserve reconnect limits and authentication
+safeguards. For `30023` or an unknown code, report the code without inferring
+a subscription failure, authentication failure or disconnect. Handle each
+disconnect once, even if no error precedes it.
+
+[core-deny]: https://github.com/nats-io/nats-server/blob/164418744058e704ded16bd015c6804e6c06b5c0/server/client.go#L6242-L6253
+[core-remove]: https://github.com/nats-io/nats-server/blob/164418744058e704ded16bd015c6804e6c06b5c0/server/client.go#L6615-L6625
+[core-limit]: https://github.com/nats-io/nats-server/blob/164418744058e704ded16bd015c6804e6c06b5c0/server/client.go#L3235-L3240
+[core-close]: https://github.com/nats-io/nats-server/blob/164418744058e704ded16bd015c6804e6c06b5c0/server/client.go#L1006-L1011
+[core-codes]: ADR-7.md#core-nats-error-codes-proposed
+[core-discussion]: https://github.com/nats-io/nats-architecture-and-design/issues/106
+[core-size]: https://github.com/nats-io/nats-server/blob/164418744058e704ded16bd015c6804e6c06b5c0/server/const.go#L88-L90
+
 #### Permissions Violation
+
+For JSON errors, follow [Structured Core NATS errors](#structured-core-nats-errors-proposed).
+The guidance below applies to text errors. If a removal includes a SID,
+verify it against the subscription on that connection. Only use subject
+and queue matching for a recognized legacy error that omits the SID.
+A malformed SID must never trigger that fallback.
 
 `Permissions Violation` means that the client tried to publish or subscribe on a
 subject for which it has no permissions. This type of error can happen or
@@ -381,12 +481,10 @@ yield the `queue` if any that was used during the subscribe operation. This
 means that a client may have permissions on a subscription, but not in a
 specific queue or some other permutation of the subject/queue.
 
-The server unfortunately doesn't make it easy for the client to know the actual
-subscription (SID) hosting the error but the logic for processing is simple:
-notify the first subscription that matches the subject and queue name (this
-assumes you track the subject and queue name in your internal subscription
-representation) - the server will send multiple error protocol messages (one per
-offense) so if multiple subscriptions, you will be able to notify all of them.
+When the server omits the SID, clients traditionally notify the first
+subscription matching the subject and queue. The server sends one error
+per violation, but the order need not match the order of subscriptions.
+This fallback cannot identify the exact subscription when several match.
 
 For subscriptions, errors are _terminal_ for the subscription, as the server
 cancels the clients interest. so the client will never get any messages on it.
@@ -464,9 +562,11 @@ to be localized when possible to the user code that caused the error.
 
 #### Maximum Subscriptions Exceeded
 
-`maximum subscriptions exceeded` is sent to the client if attempts to create
-more subscriptions than it the account is allowed. The error is not terminal to
-the connection.
+The server sends `maximum subscriptions exceeded` both when it
+[rejects a new subscription][core-limit] and when a [lower limit forces
+a disconnect][core-close]. The proposed [codes][core-codes] distinguish
+the rejected `SUB` (`30004`, connection stays open) from a disconnect
+(`30005`).
 
 #### User Authentication Revoked
 
